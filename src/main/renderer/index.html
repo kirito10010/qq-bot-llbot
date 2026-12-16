@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;"
+    />
+    <title>QQ 非官方指令机器人</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-mark">QQ</div>
+        <div>
+          <h1>非官方指令机器人</h1>
+          <p class="subtitle">LLBot / OneBot 11 · 群聊 / 单聊免 @ 指令菜单</p>
+        </div>
+      </div>
+      <div class="status-pill" id="statusPill">
+        <span class="dot" id="statusDot"></span>
+        <span id="statusText">加载中</span>
+      </div>
+    </header>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="status">状态</button>
+      <button class="tab" data-tab="config">配置</button>
+      <button class="tab" data-tab="groups">群与日志</button>
+    </nav>
+
+    <main>
+      <section class="panel active" id="panel-status">
+        <div class="card">
+          <div class="card-title">连接状态</div>
+          <div class="status-line">
+            <span class="dot big" id="statusDotBig"></span>
+            <strong id="statusHeadline">加载中</strong>
+          </div>
+          <p class="muted" id="statusDetail"></p>
+          <div class="actions">
+            <button class="btn primary" id="btnStart">启动</button>
+            <button class="btn" id="btnStop">停止</button>
+            <button class="btn ghost" id="btnOpenDir">打开数据目录</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">运行信息</div>
+          <dl class="info-grid">
+            <div><dt>机器人 QQ</dt><dd id="infoAppId">-</dd></div>
+            <div><dt>在线时长</dt><dd id="infoUptime">-</dd></div>
+            <div><dt>已加入群</dt><dd id="infoGroups">-</dd></div>
+            <div><dt>已注册指令</dt><dd id="infoCommands">-</dd></div>
+            <div class="wide"><dt>数据目录</dt><dd id="infoDataDir">-</dd></div>
+          </dl>
+        </div>
+
+        <div class="card">
+          <div class="card-title">LLBot 接入提示</div>
+          <ul class="hint-list">
+            <li>先在 LLBot 中安装 OneBot 11 插件，并启用 NTQQ 协议登录你的 QQ 小号。</li>
+            <li>在 OneBot 11 插件添加「WebSocket反向」适配器，地址填 <code>ws://127.0.0.1:38412/onebot/v11/ws</code>。</li>
+            <li>如果设置了 Token，请填写到下方配置，保持一致。</li>
+            <li>群成员直接发送 <code>菜单</code> 即可触发；完整设置请打开 Web 管理后台（默认 38411 端口）。</li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-config">
+        <form class="card" id="configForm">
+          <div class="card-title">OneBot 11 接入</div>
+          <label class="field">
+            <span>反向 WebSocket 监听端口</span>
+            <input id="inputOnebotPort" type="number" min="1024" max="65535" placeholder="38412" />
+          </label>
+          <p class="muted small" id="secretState">连接模式、路径、Token 请在 Web 管理后台「设置」中修改。</p>
+
+          <div class="card-title spaced">指令设置</div>
+          <label class="field">
+            <span>群内指令前缀</span>
+            <input id="inputPrefix" type="text" maxlength="3" placeholder="#" />
+          </label>
+          <label class="field inline">
+            <input id="inputRequirePrefix" type="checkbox" />
+            <span>群内未 @ 机器人时必须带前缀（推荐，避免刷屏）</span>
+          </label>
+          <label class="field">
+            <span>单条回复最大字符数</span>
+            <input id="inputMaxChars" type="number" min="100" max="4000" step="50" />
+          </label>
+          <label class="field inline">
+            <input id="inputAutoLaunch" type="checkbox" />
+            <span>开机自动启动</span>
+          </label>
+
+          <div class="actions">
+            <button class="btn primary" type="submit">保存并重连</button>
+            <span class="save-hint" id="saveHint"></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel" id="panel-groups">
+        <div class="card">
+          <div class="card-title">已发现的群</div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>群号</th>
+                  <th>消息数</th>
+                  <th>最后活跃</th>
+                  <th>启用</th>
+                </tr>
+              </thead>
+              <tbody id="groupTable">
+                <tr><td colspan="4" class="muted center">暂无数据，机器人收到群消息后会出现在这里</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            运行日志
+            <button class="btn ghost tiny" id="btnRefreshLogs">刷新</button>
+          </div>
+          <pre class="log-box" id="logBox">暂无日志</pre>
+        </div>
+      </section>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+</html>
