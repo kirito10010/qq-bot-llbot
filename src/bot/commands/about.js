@@ -2,7 +2,7 @@
 
 const path = require('node:path');
 
-let version = '1.0.4';
+let version = '1.0.13';
 try {
   // eslint-disable-next-line import/no-dynamic-require, global-require
   version = require(path.resolve(__dirname, '../../../package.json')).version || version;

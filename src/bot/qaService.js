@@ -18,6 +18,50 @@ class QaService {
     this.store = store;
     this.logger = logger;
     this.cooldown = new Map();
+    this._indexes = new Map();
+  }
+
+  _buildIndex(groupOpenid) {
+    const entries = this.store
+      .listByGroup(groupOpenid)
+      .filter((entry) => entry.enabled !== false);
+    const exact = new Map();
+    const fuzzy = [];
+    for (const entry of entries) {
+      const key = normalize(entry.question);
+      if (!key) continue;
+      if (entry.matchType === 'exact') {
+        if (!exact.has(key)) exact.set(key, entry);
+      } else if (entry.matchType === 'fuzzy') {
+        fuzzy.push({
+          key,
+          length: key.length,
+          createdAt: String(entry.createdAt || ''),
+          entry
+        });
+      }
+    }
+    fuzzy.sort((a, b) => {
+      if (b.length !== a.length) return b.length - a.length;
+      if (a.createdAt && b.createdAt) return a.createdAt.localeCompare(b.createdAt);
+      if (a.createdAt) return -1;
+      if (b.createdAt) return 1;
+      return 0;
+    });
+    return { exact, fuzzy };
+  }
+
+  _groupIndex(groupOpenid) {
+    const revision = this.store.revision ?? 0;
+    const cached = this._indexes.get(groupOpenid);
+    if (cached && cached.revision === revision) return cached;
+    const index = { revision, ...this._buildIndex(groupOpenid) };
+    this._indexes.delete(groupOpenid);
+    this._indexes.set(groupOpenid, index);
+    if (this._indexes.size > 64) {
+      this._indexes.delete(this._indexes.keys().next().value);
+    }
+    return index;
   }
 
   _applicable(entry, groupOpenid) {
@@ -61,33 +105,20 @@ class QaService {
 
     const value = normalize(text);
     if (!value) return null;
+    if (!groupOpenid) return null;
 
-    const entries = this.store.list().filter((entry) => this._applicable(entry, groupOpenid));
-
-    const exact = entries.find(
-      (entry) => entry.matchType === 'exact' && normalize(entry.question) === value
-    );
+    const index = this._groupIndex(groupOpenid);
+    const exact = index.exact.get(value);
     if (exact) {
       if (this._cooling(exact, groupOpenid, userOpenid, cooldownSeconds)) return { cooling: true };
       return { entry: exact };
     }
 
     let fuzzy = null;
-    for (const entry of entries) {
-      if (entry.matchType !== 'fuzzy') continue;
-      const keyword = normalize(entry.question);
-      if (!keyword || !value.includes(keyword)) continue;
-      if (!fuzzy) {
-        fuzzy = entry;
-        continue;
-      }
-      const currentLength = normalize(fuzzy.question).length;
-      if (keyword.length > currentLength) {
-        fuzzy = entry;
-      } else if (keyword.length === currentLength) {
-        const a = String(entry.createdAt || '');
-        const b = String(fuzzy.createdAt || '');
-        if (a && (!b || a < b)) fuzzy = entry;
+    for (const item of index.fuzzy) {
+      if (value.includes(item.key)) {
+        fuzzy = item.entry;
+        break;
       }
     }
 

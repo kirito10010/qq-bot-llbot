@@ -3,7 +3,7 @@
 const { requestJson } = require('./udonHttp');
 
 const WIKI = '/api/v1/wiki';
-const CACHE_MS = 60_000;
+const CACHE_MS = 5 * 60_000;
 const DIRECTORY_PAGES = 10;
 const DIRECTORY_LIMIT = 5000;
 const DIRECTORY_BYTES = 4 * 1024 * 1024;
@@ -123,6 +123,16 @@ class UdonNinjas {
     this.request = request;
     this.now = now;
     this.cache = new Map();
+    this.detailCache = new Map();
+  }
+
+  async prewarm() {
+    try {
+      await this.cached('directory', () => this.loadDirectory());
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async cached(key, load) {
@@ -145,14 +155,14 @@ class UdonNinjas {
     // One deadline belongs to the shared load, not to its individual waiters.
     const signal = AbortSignal.timeout(25_000);
     const entries = new Map();
-    let total;
-    for (let page = 1; page <= DIRECTORY_PAGES; page += 1) {
-      signal.throwIfAborted();
-      const data = await this.request(`${WIKI}/ninjas?size=1000&lite=1&page=${page}`, { maxBytes: DIRECTORY_BYTES, signal, timeoutMs: 23_000 });
-      signal.throwIfAborted();
-      total ??= data?.total;
-      if (!Number.isInteger(total) || total < 1 || total > DIRECTORY_LIMIT || data?.total !== total ||
-          !Array.isArray(data.items) || data.items.length === 0 || (data.page != null && Number(data.page) !== page)) {
+    const fetchPage = (page) => this.request(
+      `${WIKI}/ninjas?size=1000&lite=1&page=${page}`,
+      { maxBytes: DIRECTORY_BYTES, signal, timeoutMs: 23_000 }
+    ).then((data) => ({ page, data }));
+
+    const ingest = (data, page, total) => {
+      if (!Array.isArray(data?.items) || data.items.length === 0 ||
+          data.total !== total || (data.page != null && Number(data.page) !== page)) {
         throw new Error('忍者目录数据异常');
       }
       const before = entries.size;
@@ -174,15 +184,44 @@ class UdonNinjas {
               JSON.stringify([...new Set(entry.chain)].sort()) !== JSON.stringify([...new Set(previous.chain)].sort())) throw new Error('忍者目录有冲突的重复条目');
         } else entries.set(id, entry);
       }
-      if (entries.size === total) return entries;
-      if (entries.size > total || entries.size === before) break;
+      return entries.size > before;
+    };
+
+    const first = await fetchPage(1);
+    signal.throwIfAborted();
+    const { total } = first.data || {};
+    if (!Number.isInteger(total) || total < 1 || total > DIRECTORY_LIMIT) throw new Error('忍者目录数据异常');
+    ingest(first.data, 1, total);
+    if (entries.size > total) throw new Error('忍者目录不完整');
+    if (entries.size === total) return entries;
+
+    const perPage = first.data.items.length;
+    const pageCount = Math.min(DIRECTORY_PAGES, Math.max(2, Math.ceil(total / Math.max(1, perPage))));
+    let page = 2;
+    while (page <= pageCount && entries.size < total) {
+      const batch = [];
+      for (let p = page; p < Math.min(page + 4, pageCount + 1); p += 1) batch.push(fetchPage(p));
+      const results = await Promise.all(batch);
+      for (const result of results) {
+        signal.throwIfAborted();
+        const grew = ingest(result.data, result.page, total);
+        if (entries.size === total) return entries;
+        if (!grew || entries.size > total) throw new Error('忍者目录不完整');
+      }
+      page += batch.length;
     }
+    if (entries.size === total) return entries;
     throw new Error('忍者目录不完整');
   }
 
   async getDetail(entry, signal) {
     const id = ninjaId(entry?.id);
     if (!id) throw new Error('忍者 ID 无效');
+    const cached = this.detailCache.get(id);
+    if (cached && cached.until > this.now()) {
+      signal?.throwIfAborted();
+      return cached.value;
+    }
     const data = await this.request(`${WIKI}/ninja/${id}`, signal ? { signal } : undefined);
     if (ninjaId(data?.id) !== id || !Array.isArray(data.skill_refs)) throw new Error('忍者详情数据异常');
     const refs = new Map();
@@ -257,10 +296,15 @@ class UdonNinjas {
     if (hasAfterBreak) sections.push({ kind: 'breakthrough', form: 'after', title: '变身后突破',
       families: breakthroughCards(afterBreak, subs, afterCards) });
     if (!sections.length) sections.push({ kind: 'skills', form: 'before', title: '技能', cards: [], empty: '暂无技能或突破资料' });
-    return { name: entry.name, element: plain(data.element?.name), level: entry.level,
+    const view = { name: entry.name, element: plain(data.element?.name), level: entry.level,
       tags: Array.isArray(data.otags) ? data.otags.map(plain).filter(Boolean) : [],
       releaseDate: plain(data.release?.date), breakthroughDate: plain(data.btRelease?.date),
       breakthroughType: plain(data.bttype), warning, sections };
+    const now = this.now();
+    for (const [key, value] of this.detailCache) if (value.until <= now) this.detailCache.delete(key);
+    if (this.detailCache.size >= 16) this.detailCache.delete(this.detailCache.keys().next().value);
+    this.detailCache.set(id, { value: view, until: now + CACHE_MS });
+    return view;
   }
 
   mentionedCards(question) {

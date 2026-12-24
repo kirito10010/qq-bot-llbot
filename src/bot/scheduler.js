@@ -1,6 +1,6 @@
 'use strict';
 
-const TICK_MS = 30000;
+const TICK_MS = 10000;
 const LATE_TOLERANCE = 2 * 60 * 1000;
 
 class Scheduler {
@@ -11,6 +11,7 @@ class Scheduler {
     this.qaImage = qaImage;
     this.logger = logger;
     this.timer = null;
+    this.initialTimer = null;
     this.running = new Set();
   }
 
@@ -18,13 +19,21 @@ class Scheduler {
     if (this.timer) return;
     this.timer = setInterval(() => this.tick(), TICK_MS);
     if (typeof this.timer.unref === 'function') this.timer.unref();
-    setTimeout(() => this.tick(), 3000);
+    this.initialTimer = setTimeout(() => {
+      this.initialTimer = null;
+      this.tick();
+    }, 1000);
+    if (typeof this.initialTimer.unref === 'function') this.initialTimer.unref();
   }
 
   stop() {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.initialTimer) {
+      clearTimeout(this.initialTimer);
+      this.initialTimer = null;
     }
   }
 

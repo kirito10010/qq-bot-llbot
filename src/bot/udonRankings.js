@@ -3,7 +3,8 @@
 const { requestJson } = require('./udonHttp');
 const BASE = '/api/v1/rankings';
 const LIMIT = '200';
-const CACHE_MS = 60_000;
+const OPTIONS_CACHE_MS = 10 * 60_000;
+const BOARD_CACHE_MS = 2 * 60_000;
 const SELECTION_MS = 5 * 60_000;
 
 const PLAYER_COLUMNS = ['排名', '角色名', '战力', '先攻', '服务器'];
@@ -107,6 +108,8 @@ class UdonRankings {
     this.originalServers = null;
     this.loadingOriginalServers = null;
     this.originalBoards = new Map();
+    this.boardCache = new Map();
+    this.loadingBoards = new Map();
   }
 
   selectionKey(ctx) {
@@ -140,6 +143,8 @@ class UdonRankings {
       session.expires = this.now() + SELECTION_MS;
       const example = ctx.groupConfig.requirePrefix === false ? '1' : `${ctx.prefix}1`;
       const view = { name: BOARDS[kind].name, options: options.map((option) => option.name), example };
+      // 用户在挑编号的时候后台预热各合区榜单，选完后可直接命中缓存
+      this._prefetchBoards(kind, options);
       return { text: '', narutoImage: { kind: 'udonOptions', view, isCurrent, onFailure } };
     } catch {
       if (!isCurrent()) return null;
@@ -169,16 +174,41 @@ class UdonRankings {
     }
   }
 
-  async getOptions() {
-    if (this.options && this.now() < this.optionsUntil) return this.options;
+  _refreshOptions() {
     if (!this.loadingOptions) {
-      this.loadingOptions = Promise.resolve().then(() => this.request(`${BASE}/groups`)).then((data) => {
-        this.options = parseOptions(data);
-        this.optionsUntil = this.now() + CACHE_MS;
-        return this.options;
-      }).finally(() => { this.loadingOptions = null; });
+      this.loadingOptions = Promise.resolve()
+        .then(() => this.request(`${BASE}/groups`))
+        .then((data) => {
+          const options = parseOptions(data);
+          this.options = options;
+          this.optionsUntil = this.now() + OPTIONS_CACHE_MS;
+          return options;
+        })
+        .finally(() => {
+          this.loadingOptions = null;
+        });
     }
     return this.loadingOptions;
+  }
+
+  async getOptions() {
+    if (this.options && this.now() < this.optionsUntil) return this.options;
+    // 有旧列表时先返回旧列表，后台刷新，避免用户每次都要等网络
+    if (this.options) {
+      this._refreshOptions().catch(() => {});
+      return this.options;
+    }
+    return this._refreshOptions();
+  }
+
+  /** 启动后预热合区列表，打开选择页不再等待第一次网络请求 */
+  async prewarm() {
+    try {
+      await this.getOptions();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async resolveOriginalServer(value) {
@@ -295,16 +325,64 @@ class UdonRankings {
     return { matches, nearby, partial: data.items.length === 100 || data.total > data.items.length };
   }
 
-  async getBoard(kind, option, signal) {
-    const data = await this.request(rankPath(kind, option), signal ? { signal } : undefined);
-    if (!Array.isArray(data?.items) || data.items.length > Number(LIMIT)) throw new Error('榜单数据格式异常');
-    const timestamp = Number.isFinite(data.ts) && data.ts > 0 && data.ts <= 8.64e12 ? data.ts : null;
-    return {
-      ...BOARDS[kind],
-      group: option.name,
-      timestamp,
-      rows: data.items.map((item) => projectRow(kind, item, option.id === null))
+  _boardKey(kind, option) {
+    return `${kind}:${option.id === null ? 'all' : option.id}:${option.name}`;
+  }
+
+  _prefetchBoards(kind, options) {
+    if (this.prefetching) return;
+    const pending = [];
+    for (const option of options || []) {
+      const key = this._boardKey(kind, option);
+      const cached = this.boardCache.get(key);
+      if ((cached && cached.until > this.now()) || this.loadingBoards.has(key)) continue;
+      pending.push(option);
+    }
+    if (!pending.length) return;
+    let cursor = 0;
+    let failures = 0;
+    const worker = async () => {
+      while (cursor < pending.length && failures < 3) {
+        const option = pending[cursor];
+        cursor += 1;
+        try {
+          await this.getBoard(kind, option);
+        } catch {
+          failures += 1;
+        }
+      }
     };
+    this.prefetching = Promise.all([worker(), worker()]).finally(() => {
+      this.prefetching = null;
+    });
+  }
+
+  async getBoard(kind, option, signal) {
+    const key = this._boardKey(kind, option);
+    const cached = this.boardCache.get(key);
+    if (cached && cached.until > this.now()) return cached.view;
+    if (this.loadingBoards.has(key)) return this.loadingBoards.get(key);
+
+    const pending = (async () => {
+      const data = await this.request(rankPath(kind, option), signal ? { signal } : undefined);
+      if (!Array.isArray(data?.items) || data.items.length > Number(LIMIT)) throw new Error('榜单数据格式异常');
+      const timestamp = Number.isFinite(data.ts) && data.ts > 0 && data.ts <= 8.64e12 ? data.ts : null;
+      const view = {
+        ...BOARDS[kind],
+        group: option.name,
+        timestamp,
+        rows: data.items.map((item) => projectRow(kind, item, option.id === null))
+      };
+      const now = this.now();
+      for (const [id, entry] of this.boardCache) if (entry.until <= now) this.boardCache.delete(id);
+      if (this.boardCache.size >= 64) this.boardCache.delete(this.boardCache.keys().next().value);
+      this.boardCache.set(key, { view, until: now + BOARD_CACHE_MS });
+      return view;
+    })().finally(() => {
+      this.loadingBoards.delete(key);
+    });
+    this.loadingBoards.set(key, pending);
+    return pending;
   }
 }
 

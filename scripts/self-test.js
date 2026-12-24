@@ -371,6 +371,77 @@ async function main() {
   const overviewRes = await fetch(`http://127.0.0.1:${webPort}/api/overview`);
   assert.strictEqual(overviewRes.status, 401);
 
+  // 15. 群配置导出/导入附带本地图片（换电脑/换群后图片仍可用）
+  const imageName = '20261224-120000-测试图片-abcd.png';
+  fs.mkdirSync(service.paths.qaImagesDir, { recursive: true });
+  fs.writeFileSync(path.join(service.paths.qaImagesDir, imageName), Buffer.from('fake-png-bytes'));
+  service.qaStore.create({
+    groupOpenid: '123456',
+    question: '看本地图',
+    matchType: 'exact',
+    replyText: '本地图片',
+    image: { type: 'file', path: `qa/${imageName}`, mime: 'image/png', name: imageName },
+    enabled: true
+  });
+  const exportedQa = service.qaStore.exportGroup('123456');
+  const bundle = webServer.api._collectGroupImages(exportedQa);
+  assert.ok(bundle[imageName], '导出应附带本地图片');
+  assert.strictEqual(Buffer.from(bundle[imageName], 'base64').toString(), 'fake-png-bytes');
+
+  const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqbot-llbot-import-'));
+  const importLogger = { warn() {}, info() {}, error() {} };
+  const { QaStore } = require('../src/bot/qaStore');
+  const { WebApi } = require('../src/web/api');
+  const importedQa = new QaStore({
+    file: path.join(otherDir, 'qa.json'),
+    backupsDir: path.join(otherDir, 'backups'),
+    imagesDir: otherDir,
+    logger: importLogger
+  });
+  const importApi = new WebApi({
+    service: { paths: { qaImagesDir: otherDir } },
+    logger: importLogger,
+    server: null
+  });
+  // 未还原图片时文件缺失，带图问答会被跳过
+  const withoutImage = importedQa.replaceGroup('999000', exportedQa);
+  assert.strictEqual(withoutImage.skipped, 1);
+  assert.strictEqual(importApi._restoreGroupImages(bundle), 1);
+  const imported = importedQa.replaceGroup('999888', exportedQa);
+  assert.strictEqual(imported.imported, exportedQa.length);
+  assert.strictEqual(imported.skipped, 0);
+  assert.ok(fs.existsSync(path.join(otherDir, imageName)), '导入后图片文件应写入本地');
+  fs.rmSync(otherDir, { recursive: true, force: true });
+
+  // 16. 换图/删条目后自动清理未被引用的旧图片
+  const oldTime = new Date(Date.now() - 60 * 60 * 1000);
+  const oldImage = path.join(service.paths.qaImagesDir, '20261224-110000-旧图-0001.png');
+  const freshImage = path.join(service.paths.qaImagesDir, '20261224-120000-新传-0002.png');
+  fs.writeFileSync(oldImage, Buffer.from('old-image'));
+  fs.utimesSync(oldImage, oldTime, oldTime);
+  fs.writeFileSync(freshImage, Buffer.from('fresh-image'));
+  const editEntry = service.qaStore.create({
+    groupOpenid: '123456',
+    question: '换图测试',
+    matchType: 'exact',
+    replyText: '旧图',
+    image: { type: 'file', path: 'qa/20261224-110000-旧图-0001.png', mime: 'image/png', name: '旧图' },
+    enabled: true
+  });
+  // 改条目换成另一张图后，旧图不再被引用
+  service.qaStore.update(editEntry.id, {
+    replyText: '新图',
+    image: { type: 'file', path: `qa/${imageName}`, mime: 'image/png', name: imageName }
+  });
+  assert.ok(fs.existsSync(oldImage), '替换时不会直接删文件');
+  const cleanupOld = service.cleanupQaImages();
+  assert.ok(cleanupOld.removed >= 1, '应清理未被引用的旧图片');
+  assert.ok(!fs.existsSync(oldImage), '换图前的旧图应被删除');
+  assert.ok(fs.existsSync(path.join(service.paths.qaImagesDir, imageName)), '仍在使用的图片不能被删除');
+  assert.ok(fs.existsSync(freshImage), '宽限期内的新上传图片不能被删除');
+  assert.ok(service.qaStore.get(editEntry.id), '问答条目不受清理影响');
+  fs.rmSync(freshImage, { force: true });
+
   webServer.stop();
   ws.close();
   service.shutdown();

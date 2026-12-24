@@ -1,5 +1,6 @@
 'use strict';
 
+const os = require('node:os');
 const path = require('node:path');
 const {
   app,
@@ -15,9 +16,21 @@ const {
 const { BotService } = require('../bot');
 const { WebServer } = require('../web/server');
 const { registerIpc } = require('./ipc');
+const updater = require('./updater');
 
 // 固定数据目录，避免 productName 变化导致路径漂移
 app.setPath('userData', path.join(app.getPath('appData'), 'qq-bot-llbot'));
+
+// 低内存机器（云服务器等）关闭硬件加速，减少 GPU 进程内存占用
+const LOW_MEMORY = process.env.QQBOT_LOW_MEMORY === '1' || os.totalmem() <= 3 * 1024 ** 3;
+if (LOW_MEMORY) {
+  try {
+    app.disableHardwareAcceleration();
+    app.commandLine.appendSwitch('disable-gpu');
+  } catch {
+    /* ignore */
+  }
+}
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -26,13 +39,21 @@ if (!gotLock) {
 }
 
 let mainWindow = null;
+let windowDestroyTimer = null;
 let tray = null;
 let service = null;
 let webServer = null;
 let quitting = false;
 
 function showWindow() {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (windowDestroyTimer) {
+    clearTimeout(windowDestroyTimer);
+    windowDestroyTimer = null;
+  }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
@@ -67,10 +88,24 @@ function createWindow() {
     if (!quitting) {
       event.preventDefault();
       mainWindow.hide();
+      // 隐藏后延迟销毁窗口，释放后台渲染进程内存；再次打开控制台时自动重建
+      if (windowDestroyTimer) clearTimeout(windowDestroyTimer);
+      windowDestroyTimer = setTimeout(() => {
+        windowDestroyTimer = null;
+        if (!quitting && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+          mainWindow.destroy();
+          mainWindow = null;
+        }
+      }, 800);
+      if (typeof windowDestroyTimer.unref === 'function') windowDestroyTimer.unref();
     }
   });
 
   mainWindow.on('closed', () => {
+    if (windowDestroyTimer) {
+      clearTimeout(windowDestroyTimer);
+      windowDestroyTimer = null;
+    }
     mainWindow = null;
   });
 }
@@ -164,6 +199,11 @@ async function bootstrap() {
   applyAutoLaunch(config.app && config.app.autoLaunch);
 
   await service.start();
+
+  updater.init({
+    logger: service.logger,
+    getPlatformCredentials: () => service.groupStore.getNarutoCredentials()
+  });
 }
 
 app.on('second-instance', showWindow);
@@ -185,6 +225,11 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   quitting = true;
+  if (windowDestroyTimer) {
+    clearTimeout(windowDestroyTimer);
+    windowDestroyTimer = null;
+  }
+  updater.stop();
   if (webServer) webServer.stop();
   if (service) service.shutdown();
 });

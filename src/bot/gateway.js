@@ -52,6 +52,7 @@ class Gateway extends EventEmitter {
     this.nickname = '';
     this.memberCache = new Map();
     this.groupCache = new Map();
+    this.refreshingGroups = new Map();
   }
 
   _onebotConfig() {
@@ -558,35 +559,57 @@ class Gateway extends EventEmitter {
     }
   }
 
+  _refreshGroupMeta(groupId) {
+    const key = String(groupId);
+    if (this.refreshingGroups.has(key)) return;
+    const pending = this._groupName(key)
+      .then((name) => {
+        if (name && !this.stopped) {
+          this.emit('dispatch', 'GROUP_META', { group_id: key, group_name: name });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.refreshingGroups.delete(key);
+      });
+    this.refreshingGroups.set(key, pending);
+  }
+
   _handleMessageEvent(message) {
     const normalized = buildCompatEvent(message, {
       selfId: this.selfId,
       botNickname: this.nickname
     });
     if (!normalized) return;
-    const enrich = async () => {
-      let groupNamePromise = Promise.resolve('');
-      if (normalized.eventType === 'GROUP_MESSAGE_CREATE') {
-        const groupId = normalized.data.group_openid;
-        groupNamePromise = this._groupName(groupId);
-        const mentions = normalized.data.mentions || [];
-        await Promise.all(
-          mentions.map(async (mention) => {
-            if (!mention || mention.is_you) {
-              if (mention && mention.is_you && !mention.nickname) mention.nickname = this.nickname || mention.member_openid;
-              return;
-            }
-            if (mention.nickname && mention.nickname !== mention.member_openid) return;
-            mention.nickname = await this._memberName(groupId, mention.member_openid);
-          })
-        );
+
+    const data = normalized.data;
+    if (normalized.eventType === 'GROUP_MESSAGE_CREATE') {
+      const groupId = data.group_openid;
+      const key = String(groupId);
+      const cached = this.groupCache.get(key);
+      // 缓存里的群名立即带上，不阻塞消息分发
+      if (cached?.name) data.group_name = cached.name;
+      if (!cached?.name || Date.now() - cached.at >= MEMBER_CACHE_TTL_MS) {
+        this._refreshGroupMeta(groupId);
       }
-      const groupName = await groupNamePromise;
-      if (groupName) normalized.data.group_name = groupName;
-      if (this.stopped) return;
-      this.emit('dispatch', normalized.eventType, normalized.data);
-    };
-    enrich().catch((err) => this.logger.warn(`OneBot 事件预处理失败: ${err.message}`));
+      const mentions = data.mentions || [];
+      for (const mention of mentions) {
+        if (!mention) continue;
+        if (mention.is_you) {
+          if (!mention.nickname) mention.nickname = this.nickname || mention.member_openid;
+          continue;
+        }
+        if (mention.nickname && mention.nickname !== mention.member_openid) continue;
+        this._memberName(groupId, mention.member_openid)
+          .then((name) => {
+            mention.nickname = name;
+          })
+          .catch(() => {});
+      }
+    }
+
+    if (this.stopped) return;
+    this.emit('dispatch', normalized.eventType, data);
   }
 
   async _memberName(groupId, userId) {

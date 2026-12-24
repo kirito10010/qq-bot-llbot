@@ -256,6 +256,35 @@ class GroupStore {
   }
 
   /**
+   * 取一个已配置的火影站点账号，用于发布平台更新检测。
+   * 优先使用未移除、启用中的群配置，密码只在内存中返回。
+   * @returns {{username:string, password:string, groupOpenid:string}|null}
+   */
+  getNarutoCredentials() {
+    const groups = this.list().slice().sort((a, b) => {
+      const ar = a.removed ? 1 : 0;
+      const br = b.removed ? 1 : 0;
+      if (ar !== br) return ar - br;
+      const ae = a.enabled === false ? 1 : 0;
+      const be = b.enabled === false ? 1 : 0;
+      return ae - be;
+    });
+    for (const group of groups) {
+      const naruto = group.naruto || {};
+      if (!naruto.username || !naruto.passwordSet) continue;
+      const password = this.getNarutoPassword(group.groupOpenid);
+      if (password) {
+        return {
+          username: String(naruto.username).trim(),
+          password,
+          groupOpenid: group.groupOpenid
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
    * 保存火影账号；password 传空则保留原密码
    * @param {string} openid
    * @param {{username?:string, password?:string, organizationId?:number, organizationName?:string}} patch

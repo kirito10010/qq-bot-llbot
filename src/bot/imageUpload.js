@@ -4,8 +4,8 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-const MAX_IMAGE_EDGE = 1280;
-const JPEG_QUALITY = 84;
+const MAX_IMAGE_EDGE = 2560;
+const JPEG_QUALITY = 96;
 const SAFE_IMAGE_NAME = /^[\p{L}\p{N}_-][\p{L}\p{N}._-]*$/u;
 const IMAGE_MIME_EXT = {
   'image/png': '.png',
@@ -79,6 +79,8 @@ function _hasAlpha(image) {
 function optimizeImageBuffer(buffer, mime) {
   const original = { buffer, mime, ext: IMAGE_MIME_EXT[mime] || '.png', optimized: false };
   if (!IMAGE_MIME_EXT[mime] || mime === 'image/gif') return original;
+  // 客户端已经处理过的高清 WebP / 无损 PNG 不再二次转码
+  if (mime === 'image/webp' || mime === 'image/png') return original;
 
   const nativeImage = _getNativeImage();
   if (!nativeImage) return original;
@@ -97,16 +99,14 @@ function optimizeImageBuffer(buffer, mime) {
   if (!width || !height) return original;
 
   const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(width, height));
-  if (mime === 'image/webp' && scale === 1 && buffer.length <= 600 * 1024) return original;
+  // 尺寸没超标就保留原图，不再重新编码
+  if (scale === 1) return original;
 
-  let working = image;
-  if (scale < 1) {
-    working = image.resize({
-      width: Math.max(1, Math.round(width * scale)),
-      height: Math.max(1, Math.round(height * scale)),
-      quality: 'good'
-    });
-  }
+  const working = image.resize({
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+    quality: 'best'
+  });
 
   let output;
   let outputMime;
@@ -118,7 +118,6 @@ function optimizeImageBuffer(buffer, mime) {
     outputMime = 'image/jpeg';
   }
   if (!output || !output.length) return original;
-  if (scale === 1 && output.length >= buffer.length) return original;
 
   return {
     buffer: output,

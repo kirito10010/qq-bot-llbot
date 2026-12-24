@@ -9,6 +9,12 @@ function toNumber(value) {
   return Number.isFinite(num) ? num : 0;
 }
 
+function toNumberOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
 function round2(value) {
   const num = Number(value);
   if (!Number.isFinite(num)) return 0;
@@ -152,10 +158,20 @@ class NarutoService {
       .map((row) => ({
         name: String(row.memberName || '未知玩家'),
         position: String(row.position || ''),
-        battleCount: toNumber(row.ninjaBattleCount),
-        totalPoints: round2(row.totalPoints)
+        battleCount: toNumberOrNull(row.ninjaBattleCount),
+        totalPower: toNumberOrNull(row.totalPower),
+        powerIncrease: toNumberOrNull(row.powerIncrease),
+        copperContribution: toNumberOrNull(row.copperContribution),
+        beastSacrifice: toNumberOrNull(row.beastSacrifice),
+        renegadeCount: toNumberOrNull(row.renegadeCount),
+        isRenegadeLeader: toNumberOrNull(row.isRenegadeLeader),
+        lastWeekPoints: toNumberOrNull(row.lastWeekPoints),
+        thisWeekPoints: toNumberOrNull(row.thisWeekPoints),
+        totalPoints: toNumberOrNull(row.totalPoints),
+        rewardPackageName: String(row.rewardPackageName || '').trim(),
+        pointsAfterDeduction: toNumberOrNull(row.pointsAfterDeduction)
       }))
-      .sort((a, b) => b.totalPoints - a.totalPoints)
+      .sort((a, b) => (b.totalPoints ?? -Infinity) - (a.totalPoints ?? -Infinity))
       .map((row, index) => ({ ...row, rank: index + 1 }));
 
     return {

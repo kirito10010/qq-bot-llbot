@@ -1888,7 +1888,7 @@ async function renderSettings(container) {
             <button class="btn small" id="import-group" ${noGroups}>选择文件</button>
           </div>
         </div>
-        <p class="desc" style="margin:12px 0 0">不含 OneBot Token 与登录密码；导入群配置会覆盖目标群的问答与定时任务。</p>
+        <p class="desc" style="margin:12px 0 0">不含 OneBot Token 与登录密码；导出会附带问答与定时任务的本地图片；导入群配置会覆盖目标群的问答与定时任务。</p>
         <input type="file" id="import-global-file" hidden accept=".json,application/json" />
         <input type="file" id="import-group-file" hidden accept=".json,application/json" />
       </div>`;
@@ -2103,7 +2103,12 @@ async function renderSettings(container) {
           method: 'POST',
           body: { targetGroup: target, payload }
         });
-        toast(`已导入：问答 ${result.qa.imported} 条、任务 ${result.schedules.imported} 个`);
+        const skipped = (result.qa.skipped || 0) + (result.schedules.skipped || 0);
+        toast(
+          `已导入：问答 ${result.qa.imported} 条、任务 ${result.schedules.imported} 个、图片 ${result.images || 0} 张${
+            skipped ? `（跳过 ${skipped} 项）` : ''
+          }`
+        );
         renderSettings(container);
       } catch (err) {
         toast(err.message, true);
@@ -2167,39 +2172,63 @@ function readFileDataUrl(file) {
   });
 }
 
-function loadImageElement(file) {
+function loadImageFromSrc(src) {
   return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      resolve(img);
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error('图片解析失败，请换一张图片'));
-    };
-    img.src = url;
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('图片解析失败，请换一张图片'));
+    img.src = src;
   });
 }
 
+async function fileToImageDataUrl(file, mime) {
+  const raw = await readFileDataUrl(file);
+  return raw.replace(/^data:[^;,]*/, `data:${mime}`);
+}
+
 async function prepareImageUpload(file) {
-  const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name || '');
-  if (isGif) {
-    if (file.size > 5 * 1024 * 1024) throw new Error('GIF 图片不能超过 5MB');
-    const data = await readFileDataUrl(file);
+  const mime =
+    String(file.type || '').toLowerCase() ||
+    ({
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      gif: 'image/gif',
+      webp: 'image/webp',
+      bmp: 'image/bmp'
+    }[/\.([a-z0-9]+)$/i.exec(file.name || '')?.[1]?.toLowerCase()] || '');
+  const allowed = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp'];
+  if (!allowed.includes(mime)) throw new Error('只支持 png/jpg/gif/webp/bmp 图片');
+  const limit = 5 * 1024 * 1024;
+
+  if (mime === 'image/gif') {
+    if (file.size > limit) throw new Error('GIF 图片不能超过 5MB');
+    const data = await fileToImageDataUrl(file, 'image/gif');
     return { data, mime: 'image/gif', originalSize: file.size };
   }
-  const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/bmp'];
-  if (!allowed.includes(file.type) && !/\.(png|jpe?g|webp|bmp)$/i.test(file.name || '')) {
-    throw new Error('只支持 png/jpg/gif/webp/bmp 图片');
+  if (file.size > 20 * 1024 * 1024) throw new Error('图片不能超过 20MB');
+
+  const dataUrl = await fileToImageDataUrl(file, mime);
+  let img;
+  try {
+    img = await loadImageFromSrc(dataUrl);
+  } catch (err) {
+    if (file.size <= limit) {
+      return { data: dataUrl, mime, originalSize: file.size };
+    }
+    throw err;
   }
-  if (file.size > 15 * 1024 * 1024) throw new Error('图片不能超过 15MB');
-  const img = await loadImageElement(file);
   const width = img.naturalWidth || img.width;
   const height = img.naturalHeight || img.height;
   if (!width || !height) throw new Error('无法识别这张图片');
-  const scale = Math.min(1, 1280 / Math.max(width, height));
+
+  const maxEdge = 2560;
+  const scale = Math.min(1, maxEdge / Math.max(width, height));
+  // 尺寸和大小都合规时原图直传，不重新编码，避免文字截图变糊
+  if (scale === 1 && file.size <= limit - 16 * 1024) {
+    return { data: dataUrl, mime, originalSize: file.size };
+  }
+
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(width * scale));
   canvas.height = Math.max(1, Math.round(height * scale));
@@ -2208,14 +2237,33 @@ async function prepareImageUpload(file) {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  let data = canvas.toDataURL('image/webp', 0.86);
-  let mime = 'image/webp';
-  if (!data.startsWith('data:image/webp')) {
-    data = canvas.toDataURL('image/jpeg', 0.86);
-    mime = 'image/jpeg';
+
+  let data = '';
+  let outMime = 'image/webp';
+  // PNG（文字截图）优先用无损 PNG，即使需要缩小也保持清晰
+  if (mime === 'image/png') {
+    const pngData = canvas.toDataURL('image/png');
+    if ((pngData.length * 3) / 4 <= limit) {
+      data = pngData;
+      outMime = 'image/png';
+    }
   }
-  if ((data.length * 3) / 4 > 5 * 1024 * 1024) throw new Error('处理后图片仍超过 5MB，请换一张图片');
-  return { data, mime, originalSize: file.size };
+  if (!data) {
+    for (const quality of [0.98, 0.96, 0.93, 0.9, 0.85]) {
+      const webpData = canvas.toDataURL('image/webp', quality);
+      if (webpData.startsWith('data:image/webp')) {
+        data = webpData;
+        outMime = 'image/webp';
+        if ((data.length * 3) / 4 <= limit) break;
+      } else {
+        data = canvas.toDataURL('image/jpeg', quality);
+        outMime = 'image/jpeg';
+        if ((data.length * 3) / 4 <= limit) break;
+      }
+    }
+  }
+  if ((data.length * 3) / 4 > limit) throw new Error('处理后图片仍超过 5MB，请换一张图片');
+  return { data, mime: outMime, originalSize: file.size };
 }
 
 function switchFieldHtml(name, checked, text) {
@@ -2244,7 +2292,7 @@ function imagePickerHtml(prefix, image) {
           </span>
           <span class="image-drop-text">
             <b>点击或拖拽上传图片</b>
-            <span>不上传则不配图 · 自动压缩到 1280px 内</span>
+            <span>不上传则不配图 · 默认保留原图画质，仅超大图自动缩小</span>
           </span>
         </div>
         <div class="image-preview" id="${prefix}-preview" ${fileSrc ? '' : 'hidden'}>

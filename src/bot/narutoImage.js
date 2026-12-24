@@ -1,12 +1,45 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const { renderHtmlToPng } = require('./htmlImage');
 const { formatPoints } = require('./narutoService');
 
-/** 组织积分 3 列，480 刚好填满；分包 4 列需要更宽 */
-const ORG_WIDTH = 480;
+/** 组织积分全列宽表（控制在 1200 内，避免超出屏幕导致截图窗口被压缩） */
+const ORG_WIDTH = 1200;
 const SUB_WIDTH = 560;
 const MAX_HEIGHT = 20000;
+const RENDER_CACHE_TTL_MS = 60_000;
+const RENDER_CACHE_MAX = 8;
+const RENDER_CACHE_MAX_BYTES = 12 * 1024 * 1024;
+const renderCache = new Map();
+let renderCacheBytes = 0;
+
+function trimRenderCache(now = Date.now()) {
+  for (const [id, entry] of renderCache) {
+    if (entry.until <= now) {
+      renderCache.delete(id);
+      renderCacheBytes -= entry.png.length;
+    }
+  }
+  while (renderCache.size > RENDER_CACHE_MAX || renderCacheBytes > RENDER_CACHE_MAX_BYTES) {
+    const oldest = renderCache.keys().next().value;
+    const entry = renderCache.get(oldest);
+    renderCache.delete(oldest);
+    renderCacheBytes -= entry ? entry.png.length : 0;
+  }
+}
+setInterval(() => trimRenderCache(), 30_000).unref?.();
+
+function renderCacheKey(kind, view, index) {
+  try {
+    return crypto
+      .createHash('sha1')
+      .update(`${kind}|${index}|${JSON.stringify(view)}`)
+      .digest('hex');
+  } catch {
+    return '';
+  }
+}
 
 function esc(value) {
   return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => {
@@ -70,6 +103,16 @@ function baseStyle(width) {
     background: #f9fafb; border-top: 1px solid #f3f4f6;
   }
   tr.grp .right { float: right; font-weight: 400; font-size: 11.5px; color: #9ca3af; }
+  .org-table-wrap { padding: 0 12px; }
+  .org-table { width: 100%; table-layout: fixed; }
+  .org-table thead th { padding: 5px 4px; font-size: 10px; background: #f8fafc; white-space: nowrap; }
+  .org-table tbody td { padding: 4px 4px; font-size: 11.5px; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .org-table tbody tr:nth-child(even) td { background: #fafbfc; }
+  .org-table .idx { width: auto; }
+  .org-table .center { text-align: center; }
+  .org-table .num { width: auto; font-weight: 500; }
+  .org-table .num.total { font-weight: 700; color: #111827; }
+  .org-table .text { color: #4b5563; }
   .foot {
     padding: 10px 18px 14px; display: flex; justify-content: space-between;
     font-size: 10.5px; color: #d1d5db;
@@ -87,16 +130,56 @@ function rankCell(rank) {
   return `<span class="plain">${rank}</span>`;
 }
 
-/** 组织积分表（全量成员，480 宽紧凑排版） */
+function pointCell(value) {
+  if (value === null || value === undefined || value === '') return '-';
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '-';
+  const sign = num < 0 ? -1 : 1;
+  const rounded = (sign * Math.round((Math.abs(num) + Number.EPSILON) * 100)) / 100;
+  return rounded.toFixed(2);
+}
+
+function intCell(value) {
+  if (value === null || value === undefined || value === '') return '-';
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '-';
+  return String(num);
+}
+
+/** 组织积分表（全量成员、全部列） */
 function buildOrgPointsHtml(view) {
   const rows = view.rows || [];
+  const columns = [
+    { label: '#', width: 34, render: (row) => rankCell(row.rank), cls: 'idx' },
+    { label: '玩家名', width: 170, render: (row) => esc(clip(display(row.name), 16)), cls: 'name' },
+    { label: '职务', width: 62, render: (row) => esc(clip(display(row.position), 8)), cls: 'text' },
+    { label: '忍战次数', width: 52, render: (row) => intCell(row.battleCount), cls: 'num' },
+    { label: '总战力', width: 72, render: (row) => intCell(row.totalPower), cls: 'num' },
+    { label: '战力增幅', width: 72, render: (row) => intCell(row.powerIncrease), cls: 'num' },
+    { label: '铜币', width: 60, render: (row) => intCell(row.copperContribution), cls: 'num' },
+    { label: '通灵兽', width: 58, render: (row) => intCell(row.beastSacrifice), cls: 'num' },
+    { label: '叛忍', width: 46, render: (row) => intCell(row.renegadeCount), cls: 'num' },
+    { label: '车头', width: 42, render: (row) => (row.isRenegadeLeader === 1 ? '是' : ''), cls: 'center' },
+    { label: '上周剩余', width: 88, render: (row) => pointCell(row.lastWeekPoints), cls: 'num' },
+    { label: '本周积分', width: 86, render: (row) => pointCell(row.thisWeekPoints), cls: 'num' },
+    { label: '总积分', width: 88, render: (row) => pointCell(row.totalPoints), cls: 'num total' },
+    { label: '奖励礼包', width: 148, render: (row) => esc(clip(display(row.rewardPackageName), 14)), cls: 'text' },
+    { label: '扣除后积分', width: 98, render: (row) => pointCell(row.pointsAfterDeduction), cls: 'num' }
+  ];
+  const colgroup = `<colgroup>${columns.map((col) => `<col style="width:${col.width}px" />`).join('')}</colgroup>`;
+  const thead = `<thead><tr>${columns
+    .map((col) => {
+      const cls = col.cls === 'idx' ? 'idx' : col.cls === 'center' ? 'center' : col.cls.includes('num') ? 'num' : '';
+      const align = col.cls === 'idx' || col.cls === 'center' ? 'center' : col.cls.includes('num') ? 'right' : 'left';
+      return `<th class="${cls}" style="text-align:${align}">${esc(col.label)}</th>`;
+    })
+    .join('')}</tr></thead>`;
   const body = rows
     .map(
-      (row) => `<tr>
-        <td class="idx">${rankCell(row.rank)}</td>
-        <td class="name">${esc(clip(display(row.name), 26))}</td>
-        <td class="num">${formatPoints(row.totalPoints)}</td>
-      </tr>`
+      (row) =>
+        `<tr>${columns
+          .map((col) => `<td class="${col.cls}">${col.render(row)}</td>`)
+          .join('')}</tr>`
     )
     .join('');
 
@@ -110,10 +193,13 @@ function buildOrgPointsHtml(view) {
       </div>
       <div class="meta">${esc(clip(view.organizationName, 22))} · ${esc(display(view.weekDate))}</div>
     </div>
-    <table>
-      <thead><tr><th class="idx">#</th><th>玩家名</th><th class="num">总积分</th></tr></thead>
-      <tbody>${rows.length ? body : '<tr><td colspan="3" style="text-align:center;color:#9ca3af;padding:24px">暂无数据</td></tr>'}</tbody>
-    </table>
+    <div class="org-table-wrap">
+      <table class="org-table">
+        ${colgroup}
+        ${thead}
+        <tbody>${rows.length ? body : `<tr><td colspan="${columns.length}" style="text-align:center;color:#9ca3af;padding:24px">暂无数据</td></tr>`}</tbody>
+      </table>
+    </div>
     <div class="foot"><span>数据来源：火影组织积分看板</span><span>QQ 非官方指令机器人</span></div>
   `
   );
@@ -197,23 +283,49 @@ function buildUdonBoardHtml(view) {
  */
 async function renderNarutoImage(kind, view, index = 0) {
   if (!view) return null;
+  const cacheKey = renderCacheKey(kind, view, index);
+  if (cacheKey) {
+    const cached = renderCache.get(cacheKey);
+    if (cached && cached.until > Date.now()) {
+      renderCache.delete(cacheKey);
+      renderCache.set(cacheKey, cached);
+      return cached.png;
+    }
+  }
+
+  let png = null;
   if (kind === 'udonNinjaDetail') {
     const html = buildUdonNinjaDetailHtml(view, index);
-    return renderHtmlToPng({ html, width: UDON_WIDTH, maxHeight: MAX_HEIGHT, settleMs: 60, requireComplete: true });
-  }
-  if (kind === 'udonOptions' || kind === 'udonBoard') {
+    png = await renderHtmlToPng({ html, width: UDON_WIDTH, maxHeight: MAX_HEIGHT, settleMs: 60, requireComplete: true });
+  } else if (kind === 'udonOptions' || kind === 'udonBoard') {
     const html = kind === 'udonOptions' ? buildUdonOptionsHtml(view) : buildUdonBoardHtml(view);
-    return renderHtmlToPng({ html, width: UDON_WIDTH, maxHeight: MAX_HEIGHT, settleMs: 60,
+    png = await renderHtmlToPng({ html, width: UDON_WIDTH, maxHeight: MAX_HEIGHT, settleMs: 60,
       requireComplete: kind === 'udonBoard' });
+  } else {
+    const isSub = kind === 'subcontract';
+    const html = isSub ? buildSubcontractHtml(view) : buildOrgPointsHtml(view);
+    png = await renderHtmlToPng({
+      html,
+      width: isSub ? SUB_WIDTH : ORG_WIDTH,
+      maxHeight: MAX_HEIGHT,
+      settleMs: isSub ? 60 : 120
+    });
   }
-  const isSub = kind === 'subcontract';
-  const html = isSub ? buildSubcontractHtml(view) : buildOrgPointsHtml(view);
-  return renderHtmlToPng({
-    html,
-    width: isSub ? SUB_WIDTH : ORG_WIDTH,
-    maxHeight: MAX_HEIGHT,
-    settleMs: 60
-  });
+
+  if (png && cacheKey && png.length <= 4 * 1024 * 1024) {
+    const now = Date.now();
+    trimRenderCache(now);
+    while (renderCache.size >= RENDER_CACHE_MAX || renderCacheBytes + png.length > RENDER_CACHE_MAX_BYTES) {
+      const oldest = renderCache.keys().next().value;
+      if (!oldest) break;
+      const entry = renderCache.get(oldest);
+      renderCache.delete(oldest);
+      renderCacheBytes -= entry ? entry.png.length : 0;
+    }
+    renderCache.set(cacheKey, { png, until: now + RENDER_CACHE_TTL_MS });
+    renderCacheBytes += png.length;
+  }
+  return png;
 }
 
 function buildUdonNinjaDetailHtml(view, index) {
@@ -274,7 +386,9 @@ function renderNarutoText(kind, view) {
 
   const lines = [`——组织积分 · ${view.organizationName}——`, `数据日期：${view.weekDate} ｜ 共 ${view.total} 人`];
   for (const row of view.rows || []) {
-    lines.push(`${row.rank}. ${display(row.name)}  ${formatPoints(row.totalPoints)}`);
+    lines.push(
+      `${row.rank}. ${display(row.name)}  职务：${display(row.position)}  忍战：${intCell(row.battleCount)}  总战力：${intCell(row.totalPower)}  战力增幅：${intCell(row.powerIncrease)}  铜币：${intCell(row.copperContribution)}  通灵兽：${intCell(row.beastSacrifice)}  叛忍：${intCell(row.renegadeCount)}  车头：${row.isRenegadeLeader === 1 ? '是' : '-'}  上周剩余：${pointCell(row.lastWeekPoints)}  本周积分：${pointCell(row.thisWeekPoints)}  总积分：${pointCell(row.totalPoints)}  奖励礼包：${display(row.rewardPackageName)}  扣除后积分：${pointCell(row.pointsAfterDeduction)}`
+    );
   }
   return lines.join('\n');
 }

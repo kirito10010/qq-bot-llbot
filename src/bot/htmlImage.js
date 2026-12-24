@@ -1,5 +1,7 @@
 'use strict';
 
+const os = require('node:os');
+
 /**
  * HTML → PNG 渲染器。
  *
@@ -7,6 +9,11 @@
  * 压到屏幕工作区高度（1080p 机器上约 1040px）。所以这里不用「把窗口拉高再截整页」，
  * 而是固定一个小取景框，把页面内容按段上移、逐段截图，最后在页面内用 canvas 拼接成一张长图。
  * 这样图片高度只受内存限制，与屏幕分辨率无关。
+ *
+ * 性能优化：
+ * - 复用一个隐藏 BrowserWindow，避免每次出图都重新创建窗口；
+ * - 所有渲染进入同一个串行队列，避免并发截图互相干扰；
+ * - 支持提前预热窗口，第一条图片指令无需再等窗口初始化。
  */
 
 /** 取景框高度：小于任何常见工作区高度 */
@@ -14,9 +21,87 @@ const VIEWPORT_HEIGHT = 900;
 const DEFAULT_WIDTH = 760;
 const DEFAULT_MAX_HEIGHT = 20000;
 const DEFAULT_SETTLE_MS = 70;
+// 低内存机器更早释放隐藏渲染窗口，普通电脑保留更久以提升连续出图速度
+const SHARED_IDLE_MS = os.totalmem() <= 3 * 1024 ** 3 ? 10_000 : 30_000;
+
+let sharedWin = null;
+let sharedIdleTimer = null;
+let renderQueue = Promise.resolve();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function clearIdleTimer() {
+  if (sharedIdleTimer) {
+    clearTimeout(sharedIdleTimer);
+    sharedIdleTimer = null;
+  }
+}
+
+function destroySharedWindow() {
+  clearIdleTimer();
+  if (sharedWin) {
+    try {
+      if (!sharedWin.isDestroyed()) sharedWin.destroy();
+    } catch {
+      /* ignore */
+    }
+    sharedWin = null;
+  }
+}
+
+function scheduleIdleDestroy() {
+  clearIdleTimer();
+  sharedIdleTimer = setTimeout(() => {
+    sharedIdleTimer = null;
+    destroySharedWindow();
+  }, SHARED_IDLE_MS);
+  if (typeof sharedIdleTimer.unref === 'function') sharedIdleTimer.unref();
+}
+
+function getSharedWindow(width) {
+  clearIdleTimer();
+  // eslint-disable-next-line global-require
+  const { BrowserWindow } = require('electron');
+  if (sharedWin && !sharedWin.isDestroyed()) {
+    try {
+      const [currentWidth, currentHeight] = sharedWin.getContentSize();
+      if (currentWidth !== width || currentHeight !== VIEWPORT_HEIGHT) {
+        sharedWin.setContentSize(width, VIEWPORT_HEIGHT);
+      }
+    } catch {
+      /* ignore resize error */
+    }
+    return sharedWin;
+  }
+  const win = new BrowserWindow({
+    width,
+    height: VIEWPORT_HEIGHT,
+    show: false,
+    frame: false,
+    backgroundColor: '#ffffff',
+    webPreferences: {
+      sandbox: true,
+      contextIsolation: true,
+      backgroundThrottling: false
+    }
+  });
+  win.webContents.setAudioMuted(true);
+  win.on('closed', () => {
+    if (sharedWin === win) sharedWin = null;
+  });
+  sharedWin = win;
+  return win;
+}
+
+function enqueueRender(task) {
+  const run = renderQueue.then(task, task);
+  renderQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
 }
 
 function buildStitchScript(chunks, requireComplete) {
@@ -47,20 +132,7 @@ function buildStitchScript(chunks, requireComplete) {
   })()`;
 }
 
-/**
- * 把 HTML 渲染成 PNG。非 Electron 环境或渲染失败返回 null；严格模式的超高错误除外。
- *
- * @param {{
- *   html: string,
- *   width?: number,
- *   maxHeight?: number,
- *   requireComplete?: boolean, // 超出高度时抛出 ERR_IMAGE_TOO_TALL，不截断
- *   settleMs?: number,
- *   prepare?: string   // 截图前在页面里执行的 JS 表达式（用于等图片加载）
- * }} options
- * @returns {Promise<Buffer|null>}
- */
-async function renderHtmlToPng({
+async function renderWithSharedWindow({
   html,
   width = DEFAULT_WIDTH,
   maxHeight = DEFAULT_MAX_HEIGHT,
@@ -68,23 +140,8 @@ async function renderHtmlToPng({
   settleMs = DEFAULT_SETTLE_MS,
   prepare = ''
 } = {}) {
-  if (!process.versions.electron) return null;
-  if (!html) return null;
-
-  let win = null;
+  const win = getSharedWindow(width);
   try {
-    // eslint-disable-next-line global-require
-    const { BrowserWindow } = require('electron');
-    win = new BrowserWindow({
-      width,
-      height: VIEWPORT_HEIGHT,
-      show: false,
-      frame: false,
-      backgroundColor: '#ffffff',
-      webPreferences: { sandbox: true, contextIsolation: true }
-    });
-    win.webContents.setAudioMuted(true);
-
     await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
     if (prepare) {
       try {
@@ -152,6 +209,10 @@ async function renderHtmlToPng({
         }
         return 1;
       })()`);
+      // 等待页面完成两帧绘制，避免隐藏窗口在宽表格下截到上一帧导致拼接错位
+      await win.webContents.executeJavaScript(
+        'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(1))))'
+      );
       await sleep(settleMs);
 
       const image = await win.webContents.capturePage({ x: 0, y: 0, width, height: sliceHeight });
@@ -173,15 +234,58 @@ async function renderHtmlToPng({
   } catch (error) {
     if (requireComplete && error?.code === 'ERR_IMAGE_TOO_TALL') throw error;
     return null;
-  } finally {
-    if (win) {
-      try {
-        win.destroy();
-      } catch {
-        /* ignore */
-      }
-    }
   }
 }
 
-module.exports = { renderHtmlToPng, DEFAULT_WIDTH, DEFAULT_MAX_HEIGHT, VIEWPORT_HEIGHT };
+/**
+ * 把 HTML 渲染成 PNG。非 Electron 环境或渲染失败返回 null；严格模式的超高错误除外。
+ *
+ * @param {{
+ *   html: string,
+ *   width?: number,
+ *   maxHeight?: number,
+ *   requireComplete?: boolean, // 超出高度时抛出 ERR_IMAGE_TOO_TALL，不截断
+ *   settleMs?: number,
+ *   prepare?: string   // 截图前在页面里执行的 JS 表达式（用于等图片加载）
+ * }} options
+ * @returns {Promise<Buffer|null>}
+ */
+async function renderHtmlToPng({ html, ...options } = {}) {
+  if (!process.versions.electron) return null;
+  if (!html) return null;
+  try {
+    return await enqueueRender(() => renderWithSharedWindow({ html, ...options }));
+  } finally {
+    scheduleIdleDestroy();
+  }
+}
+
+/** 提前创建并加载隐藏渲染窗口，减少第一次出图等待 */
+async function prewarmHtmlRenderer({ width = DEFAULT_WIDTH } = {}) {
+  if (!process.versions.electron) return false;
+  try {
+    return await enqueueRender(async () => {
+      try {
+        const win = getSharedWindow(width);
+        const url = win.webContents.getURL();
+        if (url && url.startsWith('data:text/html')) return true;
+        await win.loadURL(
+          `data:text/html;charset=utf-8,${encodeURIComponent('<!DOCTYPE html><html><body style="margin:0;background:#fff"></body></html>')}`
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  } finally {
+    scheduleIdleDestroy();
+  }
+}
+
+module.exports = {
+  renderHtmlToPng,
+  prewarmHtmlRenderer,
+  DEFAULT_WIDTH,
+  DEFAULT_MAX_HEIGHT,
+  VIEWPORT_HEIGHT
+};

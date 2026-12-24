@@ -13,10 +13,13 @@ const {
   MAX_IMAGE_BYTES,
   IMAGE_MIME_EXT,
   formatImageFileName,
-  optimizeImageBuffer
+  optimizeImageBuffer,
+  isSafeImageName
 } = require('../bot/imageUpload');
 
 const PAGE_SIZE = 50;
+const GROUP_EXPORT_IMAGES_MAX_BYTES = 40 * 1024 * 1024;
+const GROUP_IMPORT_BODY_MAX_BYTES = 64 * 1024 * 1024;
 
 function ok(data) {
   return { status: 200, body: { ok: true, data } };
@@ -128,6 +131,74 @@ class WebApi {
 
   _resetFailures(ip) {
     this.failures.delete(ip);
+  }
+
+  /** 把条目引用的本地图片打成 base64 随群配置一起导出，换电脑/换群导入后仍可显示 */
+  _collectGroupImages(items) {
+    const imagesDir = this.service.paths.qaImagesDir;
+    const names = new Set();
+    for (const item of Array.isArray(items) ? items : []) {
+      const image = item && item.image;
+      if (!image || image.type !== 'file') continue;
+      const raw = String(image.path || '').replace(/^qa\//, '');
+      if (isSafeImageName(raw)) names.add(raw);
+    }
+    const bundled = {};
+    let total = 0;
+    for (const name of names) {
+      if (total >= GROUP_EXPORT_IMAGES_MAX_BYTES) {
+        this.logger.warn(`群配置导出图片超过 ${Math.round(GROUP_EXPORT_IMAGES_MAX_BYTES / 1024 / 1024)}MB，其余图片未附带`);
+        break;
+      }
+      try {
+        const buffer = fs.readFileSync(path.join(imagesDir, name));
+        if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) continue;
+        if (total + buffer.length > GROUP_EXPORT_IMAGES_MAX_BYTES) continue;
+        bundled[name] = buffer.toString('base64');
+        total += buffer.length;
+      } catch (err) {
+        this.logger.warn(`导出群配置时读取图片 ${name} 失败: ${err.message}`);
+      }
+    }
+    return bundled;
+  }
+
+  /** 导入群配置时还原随配置导出的本地图片 */
+  _restoreGroupImages(images) {
+    if (!images || typeof images !== 'object' || Array.isArray(images)) return 0;
+    const imagesDir = this.service.paths.qaImagesDir;
+    let restored = 0;
+    for (const [name, value] of Object.entries(images)) {
+      if (!isSafeImageName(name)) continue;
+      const data = typeof value === 'string' ? value : value && typeof value.data === 'string' ? value.data : '';
+      if (!data) continue;
+      let buffer;
+      try {
+        buffer = Buffer.from(data, 'base64');
+      } catch {
+        continue;
+      }
+      if (!buffer.length || buffer.length > MAX_IMAGE_BYTES) continue;
+      const file = path.join(imagesDir, name);
+      try {
+        if (fs.existsSync(file)) continue;
+        fs.mkdirSync(imagesDir, { recursive: true });
+        fs.writeFileSync(file, buffer);
+        restored += 1;
+      } catch (err) {
+        this.logger.warn(`导入群配置时写入图片 ${name} 失败: ${err.message}`);
+      }
+    }
+    return restored;
+  }
+
+  _cleanupQaImages() {
+    if (typeof this.service.cleanupQaImages !== 'function') return;
+    try {
+      this.service.cleanupQaImages();
+    } catch (err) {
+      this.logger.warn('清理未使用问答图片失败', err);
+    }
   }
 
   async handle({ req, res, pathname, session, ip, readJson, setSessionCookies, clearSessionCookies }) {
@@ -386,6 +457,7 @@ class WebApi {
           const task = body.id
             ? this.service.scheduleStore.update(String(body.id), body)
             : this.service.scheduleStore.create(body);
+          this._cleanupQaImages();
           return ok(task);
         } catch (err) {
           return fail(400, err.message);
@@ -395,11 +467,13 @@ class WebApi {
       case 'POST /api/schedules/copy': {
         const body = await readJson();
         try {
-          return ok(this.service.scheduleStore.copyTasks({
+          const result = this.service.scheduleStore.copyTasks({
             fromGroup: String(body.fromGroup || ''),
             toGroup: String(body.toGroup || ''),
             taskIds: body.taskIds
-          }));
+          });
+          this._cleanupQaImages();
+          return ok(result);
         } catch (err) {
           return fail(400, err.message);
         }
@@ -409,6 +483,7 @@ class WebApi {
         const body = await readJson();
         try {
           this.service.scheduleStore.remove(String(body.id || ''));
+          this._cleanupQaImages();
           return ok({ deleted: true });
         } catch (err) {
           return fail(400, err.message);
@@ -452,9 +527,11 @@ class WebApi {
         const groupOpenid = String(url.searchParams.get('group') || '');
         if (!groupOpenid) return fail(400, '缺少群标识');
         const group = this.service.groupStore.ensure(groupOpenid);
+        const qa = this.service.qaStore.exportGroup(groupOpenid);
+        const schedules = this.service.scheduleStore.exportGroup(groupOpenid);
         return ok({
           type: GROUP_EXPORT_TYPE,
-          version: 1,
+          version: 2,
           exportedAt: new Date().toISOString(),
           source: { groupOpenid, alias: group.alias || '' },
           config: {
@@ -466,14 +543,15 @@ class WebApi {
               disabledCommands: group.disabledCommands || [],
               features: group.features || {}
             },
-            qa: this.service.qaStore.exportGroup(groupOpenid),
-            schedules: this.service.scheduleStore.exportGroup(groupOpenid)
-          }
+            qa,
+            schedules
+          },
+          images: this._collectGroupImages([...qa, ...schedules])
         });
       }
 
       case 'POST /api/import/group': {
-        const body = await readJson(2 * 1024 * 1024);
+        const body = await readJson(GROUP_IMPORT_BODY_MAX_BYTES);
         const target = String(body.targetGroup || '');
         if (!target) return fail(400, '请选择要导入的群');
         const payload = body.payload || {};
@@ -506,9 +584,12 @@ class WebApi {
         if (Array.isArray(source.disabledCommands)) patch.disabledCommands = source.disabledCommands;
         this.service.groupStore.update(target, patch);
 
+        const images = this._restoreGroupImages(payload.images || config.images);
         const qa = this.service.qaStore.replaceGroup(target, config.qa || []);
         const schedules = this.service.scheduleStore.replaceGroup(target, config.schedules || []);
-        return ok({ targetGroup: target, qa, schedules });
+        if (typeof this.service.warmQaMedia === 'function') this.service.warmQaMedia();
+        this._cleanupQaImages();
+        return ok({ targetGroup: target, qa, schedules, images });
       }
 
       case 'GET /api/export/global': {
@@ -784,6 +865,7 @@ class WebApi {
           const entry = body.id
             ? this.service.qaStore.update(String(body.id), body)
             : this.service.qaStore.create(body);
+          this._cleanupQaImages();
           return ok(entry);
         } catch (err) {
           return fail(400, err.message);
@@ -794,6 +876,7 @@ class WebApi {
         const body = await readJson();
         try {
           this.service.qaStore.remove(String(body.id || ''));
+          this._cleanupQaImages();
           return ok({ deleted: true });
         } catch (err) {
           return fail(400, err.message);
@@ -841,6 +924,7 @@ class WebApi {
             entryIds: body.entryIds
           });
           if (typeof this.service.warmQaMedia === 'function') this.service.warmQaMedia();
+          this._cleanupQaImages();
           return ok(result);
         } catch (err) {
           return fail(400, err.message);

@@ -62,13 +62,19 @@ class QaStore {
     this.logger = logger;
     this.data = clone(DEFAULTS);
     this.timer = null;
+    this.revision = 0;
     this.load();
+  }
+
+  _markRevision() {
+    this.revision += 1;
   }
 
   load() {
     try {
       if (!fs.existsSync(this.file)) {
         this.save({ backup: false });
+        this._markRevision();
         return;
       }
       const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
@@ -77,6 +83,7 @@ class QaStore {
         settings: { ...DEFAULTS.settings, ...(parsed.settings || {}) },
         entries: Array.isArray(parsed.entries) ? parsed.entries : []
       };
+      this._markRevision();
     } catch (err) {
       this.logger.error('读取 qa.json 失败，已重建空库', err);
       try {
@@ -85,6 +92,7 @@ class QaStore {
         /* ignore */
       }
       this.data = clone(DEFAULTS);
+      this._markRevision();
       this.save({ backup: false });
     }
   }
@@ -104,6 +112,7 @@ class QaStore {
       next.cooldownSeconds = Math.floor(seconds);
     }
     this.data.settings = next;
+    this._markRevision();
     this.save({ backup: true });
     return this.getSettings();
   }
@@ -145,6 +154,7 @@ class QaStore {
         skipped += 1;
       }
     }
+    this._markRevision();
     this.save({ backup: true });
     return { imported, skipped };
   }
@@ -178,6 +188,7 @@ class QaStore {
 
     if (changed) {
       this.data.entries = next;
+      this._markRevision();
       this.save({ backup: true });
       this.logger.info(`问答数据已迁移为按群配置，共 ${next.length} 条`);
     }
@@ -201,6 +212,7 @@ class QaStore {
       updatedAt: nowIso()
     };
     this.data.entries.push(entry);
+    this._markRevision();
     this.save({ backup: true });
     return this.get(entry.id);
   }
@@ -218,6 +230,7 @@ class QaStore {
     };
     const clean = this._sanitize(merged, id, current.groupOpenid);
     this.data.entries[index] = { ...current, ...clean, updatedAt: nowIso() };
+    this._markRevision();
     this.save({ backup: true });
     return this.get(id);
   }
@@ -289,7 +302,10 @@ class QaStore {
       }
       changed = true;
     }
-    if (changed) this.save({ backup: true });
+    if (changed) {
+      this._markRevision();
+      this.save({ backup: true });
+    }
     return { copied, overwritten, skipped, invalid };
   }
 
@@ -297,6 +313,7 @@ class QaStore {
     const index = this.data.entries.findIndex((item) => item.id === id);
     if (index < 0) throw new Error('问答不存在');
     const [removed] = this.data.entries.splice(index, 1);
+    this._markRevision();
     this.save({ backup: true });
     return removed;
   }

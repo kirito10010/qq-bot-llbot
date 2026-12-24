@@ -21,6 +21,7 @@ const { AdminActions } = require('./adminActions');
 const { QaStore } = require('./qaStore');
 const { QaService } = require('./qaService');
 const { QaImage } = require('./qaImage');
+const { collectReferencedImages, cleanupOrphanImages } = require('./qaMedia');
 const { StatsStore } = require('./stats');
 const { ScheduleStore } = require('./scheduleStore');
 const { Scheduler } = require('./scheduler');
@@ -29,6 +30,7 @@ const { AlertService } = require('./alerts');
 const { NarutoService } = require('./narutoService');
 const { UdonRankings } = require('./udonRankings');
 const { UdonNinjas } = require('./udonNinjas');
+const { prewarmHtmlRenderer } = require('./htmlImage');
 const { ConnectionLog } = require('./connectionLog');
 
 function dayKey(date = new Date()) {
@@ -39,9 +41,9 @@ function dayKey(date = new Date()) {
 function readVersion() {
   try {
     // eslint-disable-next-line import/no-dynamic-require, global-require
-    return require(path.resolve(__dirname, '../../package.json')).version || '1.0.4';
+    return require(path.resolve(__dirname, '../../package.json')).version || '1.0.13';
   } catch {
-    return '1.0.4';
+    return '1.0.13';
   }
 }
 
@@ -112,6 +114,8 @@ class BotService extends EventEmitter {
 
     this.stats = new StatsStore({ file: this.paths.statsFile, logger: this.logger });
     this.naruto = new NarutoService({ groupStore: this.groupStore, logger: this.logger });
+    this.udonRankings = new UdonRankings();
+    this.udonNinjas = new UdonNinjas();
     this.scheduleStore = new ScheduleStore({
       file: this.paths.schedulesFile,
       backupsDir: this.paths.backupsDir,
@@ -126,6 +130,14 @@ class BotService extends EventEmitter {
     this._cleanupLogs();
     this._logCleanupTimer = setInterval(() => this._cleanupLogs(), 6 * 60 * 60 * 1000);
     this._logCleanupTimer.unref();
+    this._imageCleanupTimer = setInterval(() => {
+      try {
+        this.cleanupQaImages();
+      } catch (err) {
+        this.logger.warn('清理未使用问答图片失败', err);
+      }
+    }, 60 * 60 * 1000);
+    if (typeof this._imageCleanupTimer.unref === 'function') this._imageCleanupTimer.unref();
     this._authTimer = setInterval(() => {
       try {
         this.expireAuthorizations();
@@ -149,8 +161,8 @@ class BotService extends EventEmitter {
       speakerStats: this.stats,
       schedules: this.scheduleStore,
       naruto: this.naruto,
-      udonRankings: new UdonRankings(),
-      udonNinjas: new UdonNinjas(),
+      udonRankings: this.udonRankings,
+      udonNinjas: this.udonNinjas,
       getScheduler: () => this.scheduler,
       mailer: this.mailer,
       stats: { recordCommand: () => this.recordCommand() },
@@ -164,6 +176,7 @@ class BotService extends EventEmitter {
     this.selfId = this.config.get().bot.selfId || '';
     this.webPort = 0;
     this._statsTimer = null;
+    this._prewarmTimer = null;
 
     this.api = null;
     this.gateway = null;
@@ -271,6 +284,11 @@ class BotService extends EventEmitter {
       this.connectionLog.resetRetry();
       this.adminActions.clearCache();
       this.warmQaMedia();
+      try {
+        this.cleanupQaImages();
+      } catch (err) {
+        this.logger.warn('清理未使用问答图片失败', err);
+      }
     });
     this.gateway.on('recoveryFailed', close => {
       this.alerts.recoveryFailed(close).catch(() => this.logger.warn('重连失败告警处理异常'));
@@ -283,6 +301,12 @@ class BotService extends EventEmitter {
     this.gateway.on('dispatch', (eventType, data) => {
       if (eventType === 'GROUP_LIST_SYNC') {
         this.handleGroupList(data);
+        return;
+      }
+      if (eventType === 'GROUP_META') {
+        if (data && data.group_id && data.group_name) {
+          this.updateGroupName(String(data.group_id), data.group_name);
+        }
         return;
       }
       if (eventType === 'READY' && data && data.user) {
@@ -332,7 +356,33 @@ class BotService extends EventEmitter {
     if (started && typeof started.catch === 'function') {
       started.catch((err) => this.logger.error('启动 OneBot 网关失败', err));
     }
+    if (this.electronApp) this._warmRuntimeCaches();
     return this.getStatus();
+  }
+
+  /** 预热出图窗口、榜单合区列表和忍者目录，减少首条指令等待 */
+  _warmRuntimeCaches() {
+    if (this._prewarmTimer) {
+      clearTimeout(this._prewarmTimer);
+      this._prewarmTimer = null;
+    }
+    Promise.resolve()
+      .then(() => prewarmHtmlRenderer({ width: 760 }))
+      .catch(() => {});
+    if (this.udonRankings && typeof this.udonRankings.prewarm === 'function') {
+      Promise.resolve()
+        .then(() => this.udonRankings.prewarm())
+        .catch(() => {});
+    }
+    this._prewarmTimer = setTimeout(() => {
+      this._prewarmTimer = null;
+      if (this.udonNinjas && typeof this.udonNinjas.prewarm === 'function') {
+        Promise.resolve()
+          .then(() => this.udonNinjas.prewarm())
+          .catch(() => {});
+      }
+    }, 4000);
+    if (typeof this._prewarmTimer.unref === 'function') this._prewarmTimer.unref();
   }
 
   stop() {
@@ -374,6 +424,10 @@ class BotService extends EventEmitter {
   _disposeConnection() {
     this.alerts.reset();
     this.connectionLog.resetRetry();
+    if (this._prewarmTimer) {
+      clearTimeout(this._prewarmTimer);
+      this._prewarmTimer = null;
+    }
     if (this.gateway) {
       try {
         this.gateway.removeAllListeners();
@@ -566,11 +620,23 @@ class BotService extends EventEmitter {
     this.connectionLog.cleanup();
   }
 
+  /** 删除不再被任何问答/定时任务引用的本地图片，避免换图或删条目后旧图一直残留 */
+  cleanupQaImages(options = {}) {
+    const referenced = collectReferencedImages(this.qaStore.list(), this.scheduleStore.list());
+    const result = cleanupOrphanImages(this.paths.qaImagesDir, referenced, options);
+    if (result.removed > 0) {
+      this.logger.info(`清理未使用问答图片 ${result.removed} 张，释放 ${Math.round(result.bytes / 1024)}KB`);
+    }
+    return result;
+  }
+
   shutdown() {
     clearInterval(this._logCleanupTimer);
     this._logCleanupTimer = null;
     clearInterval(this._authTimer);
     this._authTimer = null;
+    clearInterval(this._imageCleanupTimer);
+    this._imageCleanupTimer = null;
     this.stop();
   }
 }

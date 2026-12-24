@@ -4,6 +4,8 @@ const { renderHtmlToPng } = require('./htmlImage');
 
 const WIDTH = 480;
 const MAX_HEIGHT = 20000;
+const RENDER_CACHE_TTL_MS = 30_000;
+const renderCache = new Map();
 
 function esc(value) {
   return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => {
@@ -88,7 +90,28 @@ function buildHtml(data) {
  */
 async function renderRankingImage(data) {
   if (!process.versions.electron) return null;
-  return renderHtmlToPng({ html: buildHtml(data), width: WIDTH, maxHeight: MAX_HEIGHT, settleMs: 70 });
+  let cacheKey = '';
+  try {
+    cacheKey = JSON.stringify(data);
+  } catch {
+    cacheKey = '';
+  }
+  if (cacheKey) {
+    const cached = renderCache.get(cacheKey);
+    if (cached && cached.until > Date.now()) {
+      renderCache.delete(cacheKey);
+      renderCache.set(cacheKey, cached);
+      return cached.png;
+    }
+  }
+  const png = await renderHtmlToPng({ html: buildHtml(data), width: WIDTH, maxHeight: MAX_HEIGHT, settleMs: 50 });
+  if (png && cacheKey) {
+    const now = Date.now();
+    for (const [key, entry] of renderCache) if (entry.until <= now) renderCache.delete(key);
+    while (renderCache.size >= 8) renderCache.delete(renderCache.keys().next().value);
+    renderCache.set(cacheKey, { png, until: now + RENDER_CACHE_TTL_MS });
+  }
+  return png;
 }
 
 module.exports = { renderRankingImage, buildHtml, WIDTH };
